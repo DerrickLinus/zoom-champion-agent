@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import os
 
+import httpx
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -14,6 +16,8 @@ except ImportError:
     pass
 
 from .agent_service import CompanionAgent
+import logging
+
 from .bailian_client import BailianClient
 from .orchestrator import Orchestrator
 from .park_data import park_snapshot, park_topology
@@ -22,6 +26,7 @@ from .schemas import Preferences, RoutePlanRequest, ReplanRequest, StartSessionR
 from .session_store import get
 
 app = FastAPI(title="Hongshan Companion API", version="0.2.0")
+logger = logging.getLogger(__name__)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 orchestrator = Orchestrator()
 companion_agent = CompanionAgent()
@@ -151,6 +156,34 @@ def synthesize(req: SpeechRequest):
     client = BailianClient()
     if not client.enabled:
         return {"enabled": False, "audio_base64": None, "message": "请在 backend/.env 配置 DASHSCOPE_API_KEY"}
+    # 首选 qwen3-tts（原生 REST，返回可下载的音频 URL）；cosyvoice 作为回退，
+    # 两套模型共用这两个环境变量名，键名保留 cosyvoice 只是为了 .env 兼容。
+    rest_model = os.getenv("QWEN_TTS_MODEL", "qwen3-tts-flash")
+    rest_voice = req.voice or os.getenv("QWEN_TTS_VOICE", "Cherry")
+    try:
+        import base64 as b64
+        response = httpx.post(
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            headers={"Authorization": f"Bearer {client.api_key}", "Content-Type": "application/json"},
+            json={"model": rest_model, "input": {"text": req.text, "voice": rest_voice}},
+            timeout=float(os.getenv("BAILIAN_TIMEOUT_SECONDS", "90")),
+        )
+        response.raise_for_status()
+        audio = response.json().get("output", {}).get("audio", {})
+        data = audio.get("data")
+        url = audio.get("url")
+        if data:
+            return {"enabled": True, "mime_type": "audio/wav", "audio_base64": data}
+        if url:
+            fetched = httpx.get(url, timeout=60)
+            fetched.raise_for_status()
+            # qwen3-tts 返回 RIFF(WAV)；前端按 audio/mpeg 播放 wav 也能被浏览器识别，
+            # 但按真实格式返回更严谨。
+            mime = "audio/wav" if fetched.content[:4] == b"RIFF" else "audio/mpeg"
+            return {"enabled": True, "mime_type": mime, "audio_base64": b64.b64encode(fetched.content).decode("ascii")}
+        raise RuntimeError(f"qwen3-tts response has no audio: keys={list(audio.keys())}")
+    except Exception as rest_exc:
+        logger.warning("qwen3-tts REST failed (%s), falling back to cosyvoice SDK", rest_exc)
     try:
         from dashscope.audio.tts_v2 import SpeechSynthesizer
         synthesizer = SpeechSynthesizer(
