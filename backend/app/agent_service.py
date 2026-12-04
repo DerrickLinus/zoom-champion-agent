@@ -126,6 +126,32 @@ chapters 必须是 {chapter_count} 个对象，每个对象字段：point, label
                         chapter.setdefault("action", chapter.get("npc_task", "完成一次安静观察"))
                     parsed["subtitle"] = f"{parsed.get('subtitle', STYLE_LABELS[style])} · {route_theme}"
                     parsed["hook"] = f"{parsed.get('hook', '')} 这条路线依次经过：{route_signature}。"
+                # possible_endings 前端按字符串列表渲染；不同模型可能给出
+                # {condition, text} / {type, description} 等对象形状，统一拍平，
+                # 避免 React 渲染对象导致整个页面崩溃。
+                endings = parsed.get("possible_endings")
+                if isinstance(endings, list):
+                    flat = []
+                    for item in endings:
+                        if isinstance(item, str):
+                            flat.append(item)
+                        elif isinstance(item, dict):
+                            text = str(item.get("text") or item.get("description") or "")
+                            cond = str(item.get("condition") or item.get("type") or "")
+                            flat.append(f"{cond}：{text}" if cond and text and cond not in text else (text or cond or json.dumps(item, ensure_ascii=False)))
+                        else:
+                            flat.append(str(item))
+                    parsed["possible_endings"] = [e for e in flat if e]
+                ending = parsed.get("ending")
+                if isinstance(ending, str) and ending.lstrip().startswith(("[", "{")):
+                    try:
+                        obj = json.loads(ending)
+                        if isinstance(obj, list):
+                            parsed["ending"] = "\n".join(
+                                (x.get("description") or x.get("text") or str(x)) if isinstance(x, dict) else str(x)
+                                for x in obj)
+                    except ValueError:
+                        pass
                 return parsed, "bailian_story_agent"
         except Exception:
             pass
